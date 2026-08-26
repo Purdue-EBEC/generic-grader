@@ -58,7 +58,7 @@ def _diff_mask(actual, expected, rtol: float, atol: float):
     """Boolean mask of elements that differ under the dtype's comparison rule."""
     kind = np.dtype(expected.dtype).kind
     if kind == "f":
-        return ~np.isclose(actual, expected, rtol=rtol, atol=atol)
+        return ~np.isclose(actual, expected, rtol=rtol, atol=atol, equal_nan=True)
     if kind in ("i", "u") and _tolerance_applies(expected.dtype, rtol, atol):
         return _int_not_close(actual, expected, rtol, atol)
     # Exact elementwise inequality; for structured arrays this can raise
@@ -122,8 +122,9 @@ def array_compare(
 
     Integer and floating arrays compare within ``rtol``/``atol``; integer
     arrays at ``rtol == atol == 0`` and all non-numeric dtypes compare
-    exactly.  If a numpy comparison function raises, the exception is
-    propagated.
+    exactly.  NaNs in the same position of floating arrays are equal, as
+    they are for scalars in ``deep_compare``.  If a numpy comparison
+    function raises, the exception is propagated.
     """
     # Check np.array dtype attributes.
     expected_dtype = getattr(expected, "dtype", None)
@@ -161,7 +162,7 @@ def array_compare(
                 _int_not_close(actual, expected, rtol, atol)
             )
         else:
-            equal = np.allclose(actual, expected, rtol=rtol, atol=atol)
+            equal = np.allclose(actual, expected, rtol=rtol, atol=atol, equal_nan=True)
     else:
         equal = np.array_equal(actual, expected)
 

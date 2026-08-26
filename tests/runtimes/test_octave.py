@@ -34,6 +34,7 @@ from contextlib import ExitStack
 from io import BytesIO, StringIO
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from generic_grader.runtimes import octave as octave_mod
@@ -46,6 +47,7 @@ from generic_grader.runtimes.octave import (
     OctaveRuntime,
     OctaveRuntimeError,
     OctaveTimeoutError,
+    _decode_returned_values,
     _format_args,
     _format_scalar,
 )
@@ -236,11 +238,16 @@ class TestBuildEvalExpression:
         assert "main(" not in expr
 
     def test_function_mode_with_positional_args(self):
+        """Without a sidecar, function mode emits the plain call —
+        used by internal callers / tests that don't need to capture
+        the return value."""
         expr = OctaveRuntime._build_eval_expression(
             self._opts(obj_name="greet", args=("world",)),
             stem="greet",
         )
         assert "greet(['world']);" in expr
+        # No sidecar path passed → no jsonencode wiring.
+        assert "jsonencode" not in expr
 
     def test_function_mode_with_kwargs(self):
         expr = OctaveRuntime._build_eval_expression(
@@ -268,6 +275,358 @@ class TestBuildEvalExpression:
         assert "fprintf(stderr" in expr
         assert "exit(1)" in expr
         assert "exit(0)" in expr
+
+    def test_function_mode_with_sidecar_wires_jsonencode(self):
+        """When a sidecar path is passed we inject the capture harness:
+        introspect ``nargout``, gather results into a cell, and
+        ``jsonencode`` them to the file the parent can read after
+        Octave exits."""
+        expr = OctaveRuntime._build_eval_expression(
+            self._opts(obj_name="foo", args=(2,)),
+            stem="foo",
+            sidecar_path="/tmp/gg_octave_return_abc.json",
+        )
+        # The introspection line is there …
+        assert "nargout('foo')" in expr
+        # … varargout is treated as one output …
+        assert "gg_nout__ < 0" in expr
+        # … the call happens …
+        assert "foo(2)" in expr
+        # … and the JSON write goes to the exact path we passed.
+        assert "'/tmp/gg_octave_return_abc.json'" in expr
+        # … with each value's recursive type description alongside it, and
+        # NaN/Inf kept as numbers rather than null.
+        assert "function gg_d__ = gg_describe__" in expr
+        assert "gg_widen__" in expr
+        assert "jsonencode(struct('values'" in expr
+        assert "'types'" in expr
+        assert "'ConvertInfAndNaN', false" in expr
+
+    def test_sidecar_path_with_single_quote_is_escaped(self):
+        """Octave single-quoted strings escape ``'`` by doubling it.
+        A path containing a single quote (rare but possible in
+        ``TMPDIR``) must not break the injected expression.  Requires
+        function-mode (some ``args``) so the sidecar wiring is emitted."""
+        expr = OctaveRuntime._build_eval_expression(
+            self._opts(obj_name="foo", args=(1,)),
+            stem="foo",
+            sidecar_path="/weird/it's/path.json",
+        )
+        assert "'/weird/it''s/path.json'" in expr
+
+    def test_script_mode_ignores_sidecar(self):
+        """Script mode has no single return value; even if a caller
+        passes a sidecar path we don't emit the capture wiring."""
+        expr = OctaveRuntime._build_eval_expression(
+            self._opts(obj_name="main"),
+            stem="main",
+            sidecar_path="/tmp/unused.json",
+        )
+        assert "jsonencode" not in expr
+        assert "nargout" not in expr
+        assert "gg_describe__" not in expr
+
+
+# ---------------------------------------------------------------------------
+# _decode_returned_values
+# ---------------------------------------------------------------------------
+class TestDecodeReturnedValues:
+    """Unit tests for the top-level decoder that unwraps the sidecar
+    by ``nargout`` — zero → ``None``, one → bare value, two or more →
+    tuple."""
+
+    def test_single_element_unwrapped(self):
+        result = _decode_returned_values(_typed((42, (1, 1), "double")))
+        assert result == 42
+        # And it is not a 1-tuple.
+        assert not isinstance(result, tuple)
+
+    def test_accepts_raw_json_text(self):
+        text = '{"values":[10],"types":[{"class":"double","size":[1,1]}]}'
+        assert _decode_returned_values(text) == 10
+
+    def test_bytes_payload(self):
+        """Reading the sidecar as bytes must decode identically to
+        reading as text."""
+        data = b'{"values":[10],"types":[{"class":"double","size":[1,1]}]}'
+        assert _decode_returned_values(data) == 10
+
+    @pytest.mark.parametrize("payload", ["42", "[1, 2]", "[]"])
+    def test_non_object_payload_raises_valueerror(self, payload):
+        with pytest.raises(ValueError, match="must be a JSON object"):
+            _decode_returned_values(payload)
+
+
+def _d(size, cls, items=None):
+    """One value's type descriptor, as the Octave harness writes it."""
+    desc = {"class": cls, "size": list(size)}
+    if items is not None:
+        desc["items"] = items
+    return desc
+
+
+def _typed(*values):
+    """Build the sidecar from (value, size, class[, items]) tuples."""
+    return {"values": [v[0] for v in values], "types": [_d(*v[1:]) for v in values]}
+
+
+class TestDecodeTypedPayload:
+    """The sidecar carries each value's Octave size and class, which
+    ``jsonencode`` alone throws away.  These run without Octave."""
+
+    def test_row_vector_is_1d_float64(self):
+        result = _decode_returned_values(_typed(([1, 2, 3], (1, 3), "double")))
+        assert result.shape == (3,)
+        assert result.dtype == np.float64
+
+    def test_column_vector_keeps_shape(self):
+        result = _decode_returned_values(_typed(([1, 2, 3], (3, 1), "double")))
+        assert result.shape == (3, 1)
+
+    def test_row_and_column_differ(self):
+        row = _decode_returned_values(_typed(([1, 2], (1, 2), "double")))
+        col = _decode_returned_values(_typed(([1, 2], (2, 1), "double")))
+        assert row.shape != col.shape
+
+    @pytest.mark.parametrize(
+        "size, shape",
+        [((1, 0), (0,)), ((0, 1), (0, 1)), ((0, 3), (0, 3)), ((3, 0), (3, 0))],
+    )
+    def test_empty_arrays_keep_shape(self, size, shape):
+        result = _decode_returned_values(_typed(([], size, "double")))
+        assert result.shape == shape
+
+    def test_matrix_and_3d_shapes_unchanged(self):
+        mat = _decode_returned_values(_typed(([[1, 2], [3, 4]], (2, 2), "double")))
+        assert mat.shape == (2, 2)
+        cube = [[[1, 5], [3, 7]], [[2, 6], [4, 8]]]
+        assert _decode_returned_values(_typed((cube, (2, 2, 2), "double"))).shape == (
+            2,
+            2,
+            2,
+        )
+
+    def test_double_scalar_is_float_even_when_integral(self):
+        result = _decode_returned_values(_typed((5, (1, 1), "double")))
+        assert type(result) is float
+        assert result == 5.0
+
+    def test_integer_class_scalar_is_int(self):
+        result = _decode_returned_values(_typed((5, (1, 1), "int32")))
+        assert type(result) is int
+
+    def test_logical_scalar_is_bool(self):
+        assert _decode_returned_values(_typed((True, (1, 1), "logical"))) is True
+
+    @pytest.mark.parametrize(
+        "cls, dtype",
+        [
+            ("double", np.float64),
+            ("single", np.float32),
+            ("int8", np.int8),
+            ("uint8", np.uint8),
+            ("int32", np.int32),
+            ("int64", np.int64),
+            ("logical", np.bool_),
+        ],
+    )
+    def test_array_dtype_follows_octave_class(self, cls, dtype):
+        values = [True, False] if cls == "logical" else [1, 2]
+        result = _decode_returned_values(_typed((values, (1, 2), cls)))
+        assert result.dtype == dtype
+
+    def test_integral_and_fractional_doubles_share_a_dtype(self):
+        """A reference returning [2 4] and a student returning
+        [2.0000001 4] must both be float64 so tolerance applies."""
+        ref = _decode_returned_values(_typed(([2, 4], (1, 2), "double")))
+        stu = _decode_returned_values(_typed(([2.0000001, 4], (1, 2), "double")))
+        assert ref.dtype == stu.dtype
+
+    def test_nan_and_inf_survive_the_json_text(self):
+        text = (
+            '{"values":[[1,NaN,-Infinity]],"types":[{"class":"double","size":[1,3]}]}'
+        )
+        result = _decode_returned_values(text)
+        assert result.dtype == np.float64
+        assert math.isnan(result[1])
+        assert result[2] == -math.inf
+
+    def test_nan_scalar(self):
+        text = '{"values":[NaN],"types":[{"class":"double","size":[1,1]}]}'
+        assert math.isnan(_decode_returned_values(text))
+
+    def test_char_row_is_str(self):
+        assert _decode_returned_values(_typed(("abc", (1, 3), "char"))) == "abc"
+
+    def test_char_matrix_is_list_of_rows(self):
+        result = _decode_returned_values(_typed((["ab", "cd"], (2, 2), "char")))
+        assert result == ["ab", "cd"]
+
+    def test_cell_row_keeps_mixed_types(self):
+        items = [_d((1, 1), "double"), _d((1, 1), "char")]
+        result = _decode_returned_values(_typed(([1, "a"], (1, 2), "cell", items)))
+        assert result == [1.0, "a"]
+        assert type(result[0]) is float
+
+    def test_cell_column_is_nested(self):
+        items = [_d((1, 1), "double"), _d((1, 1), "char")]
+        result = _decode_returned_values(_typed(([1, "a"], (2, 1), "cell", items)))
+        assert result == [[1.0], ["a"]]
+
+    def test_cell_matrix_is_rebuilt_from_column_major(self):
+        """``jsonencode({1,2;3,4})`` is ``[1,3,2,4]``."""
+        items = [_d((1, 1), "double")] * 4
+        result = _decode_returned_values(_typed(([1, 3, 2, 4], (2, 2), "cell", items)))
+        assert result == [[1.0, 2.0], [3.0, 4.0]]
+
+    def test_empty_cell_is_empty_list(self):
+        assert _decode_returned_values(_typed(([], (0, 0), "cell", []))) == []
+
+    def test_array_inside_cell_keeps_shape_and_dtype(self):
+        items = [_d((2, 1), "int32")]
+        result = _decode_returned_values(_typed(([[1, 2]], (1, 1), "cell", items)))
+        assert result[0].dtype == np.int32
+        assert result[0].shape == (2, 1)
+
+    def test_scalar_inside_cell_uses_its_class(self):
+        items = [_d((1, 1), "int32"), _d((1, 1), "logical")]
+        result = _decode_returned_values(_typed(([5, True], (1, 2), "cell", items)))
+        assert type(result[0]) is int
+        assert result[1] is True
+
+    def test_nested_cell_is_a_list_but_matrix_is_an_array(self):
+        """``{[2 3], {2, 3}}`` encodes both elements as ``[2,3]``."""
+        items = [
+            _d((1, 2), "double"),
+            _d((1, 2), "cell", [_d((1, 1), "double")] * 2),
+        ]
+        result = _decode_returned_values(
+            _typed(([[2, 3], [2, 3]], (1, 2), "cell", items))
+        )
+        assert isinstance(result[0], np.ndarray)
+        assert result[1] == [2.0, 3.0]
+
+    def test_cell_nested_three_deep(self):
+        inner = _d((1, 1), "cell", [_d((1, 1), "char")])
+        outer = _d((1, 1), "cell", [inner])
+        result = _decode_returned_values(_typed(([[["x"]]], (1, 1), "cell", [outer])))
+        assert result == [[["x"]]]
+
+    def test_cell_descriptor_item_count_mismatch_raises_valueerror(self):
+        bad = _typed(([1, 2], (1, 2), "cell", [_d((1, 1), "double")]))
+        with pytest.raises(ValueError):
+            _decode_returned_values(bad)
+
+    def test_struct_values_decode_to_floats(self):
+        result = _decode_returned_values(_typed(({"a": 1, "b": "x"}, (1, 1), "struct")))
+        assert result == {"a": 1.0, "b": "x"}
+        assert type(result["a"]) is float
+
+    def test_struct_fields_decode_by_json_type(self):
+        fields = {"v": [1, 2], "t": [True, False], "m": ["x", 1], "s": {"n": 1}}
+        result = _decode_returned_values(_typed((fields, (1, 1), "struct")))
+        assert result["v"].dtype == np.float64
+        assert result["t"].dtype == np.bool_
+        assert result["m"] == ["x", 1.0]
+        assert result["s"] == {"n": 1.0}
+
+    def test_multiple_values_become_tuple(self):
+        result = _decode_returned_values(
+            _typed((1, (1, 1), "double"), ([1, 2], (2, 1), "double"))
+        )
+        assert isinstance(result, tuple)
+        assert result[0] == 1.0
+        assert result[1].shape == (2, 1)
+
+    def test_no_values_is_none(self):
+        assert _decode_returned_values({"values": [], "types": []}) is None
+
+    def test_missing_key_raises_valueerror(self):
+        with pytest.raises(ValueError, match="types"):
+            _decode_returned_values({"values": []})
+
+    def test_length_mismatch_raises_valueerror(self):
+        bad = {"values": [1], "types": []}
+        with pytest.raises(ValueError, match="same length"):
+            _decode_returned_values(bad)
+
+    def test_unknown_class_falls_back_to_plain_decoding(self):
+        assert _decode_returned_values(_typed((7, (1, 1), "weird"))) == 7
+
+
+# ---------------------------------------------------------------------------
+# _read_sidecar
+# ---------------------------------------------------------------------------
+class TestReadSidecar:
+    def test_none_path_returns_none(self):
+        assert OctaveRuntime._read_sidecar(None) is None
+
+    def test_missing_file_returns_none(self, tmp_path):
+        """If Octave never got to the write — e.g. it crashed before
+        the ``jsonencode`` line — we treat the return value as
+        absent rather than surfacing a filesystem error."""
+        missing = tmp_path / "does-not-exist.json"
+        assert OctaveRuntime._read_sidecar(str(missing)) is None
+
+    def test_empty_file_returns_none(self, tmp_path):
+        empty = tmp_path / "empty.json"
+        empty.write_text("")
+        assert OctaveRuntime._read_sidecar(str(empty)) is None
+
+    def test_whitespace_only_returns_none(self, tmp_path):
+        blank = tmp_path / "blank.json"
+        blank.write_text("   \n\t")
+        assert OctaveRuntime._read_sidecar(str(blank)) is None
+
+    def test_valid_payload_decoded(self, tmp_path):
+        sidecar = tmp_path / "ok.json"
+        sidecar.write_text('{"values":[7],"types":[{"class":"double","size":[1,1]}]}')
+        assert OctaveRuntime._read_sidecar(str(sidecar)) == 7
+
+    def test_malformed_json_raises_octave_runtime_error(self, tmp_path):
+        """A corrupt sidecar (e.g. Octave printed something on the
+        wrong stream) should surface as an :class:`OctaveRuntimeError`
+        so ``__User__.call_obj`` renders it like any other Octave
+        error — not as a bare :class:`json.JSONDecodeError`."""
+        bad = tmp_path / "bad.json"
+        bad.write_text("{not-json")
+        with pytest.raises(OctaveRuntimeError) as excinfo:
+            OctaveRuntime._read_sidecar(str(bad))
+        assert "decode" in str(excinfo.value).lower()
+
+    def test_non_array_payload_raises_octave_runtime_error(self, tmp_path):
+        """``_decode_returned_values`` rejects non-arrays with
+        :class:`ValueError`; ``_read_sidecar`` must translate that
+        into the language-appropriate runtime error."""
+        bad = tmp_path / "bad.json"
+        bad.write_text('"scalar string, not an array"')
+        with pytest.raises(OctaveRuntimeError):
+            OctaveRuntime._read_sidecar(str(bad))
+
+    def test_wrongly_typed_value_raises_octave_runtime_error(self, tmp_path):
+        """A value that cannot become its declared class (here a dict
+        declared ``double``) is a TypeError inside numpy/float; it must
+        still surface as an OctaveRuntimeError."""
+        bad = tmp_path / "bad.json"
+        bad.write_text('{"values":[{"a":1}],"types":[{"class":"double","size":[1,1]}]}')
+        with pytest.raises(OctaveRuntimeError):
+            OctaveRuntime._read_sidecar(str(bad))
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            '{"values":[1],"types":[{"size":[1,1]}]}',
+            '{"values":[[1]],"types":[{"class":"cell","size":[1,1]}]}',
+            '{"values":[1],"types":["double"]}',
+        ],
+    )
+    def test_malformed_descriptor_raises_octave_runtime_error(self, tmp_path, payload):
+        """A descriptor missing a key, a cell without items, or a bare
+        string must not escape as KeyError/TypeError."""
+        bad = tmp_path / "bad.json"
+        bad.write_text(payload)
+        with pytest.raises(OctaveRuntimeError):
+            OctaveRuntime._read_sidecar(str(bad))
 
 
 # ---------------------------------------------------------------------------
@@ -732,6 +1091,170 @@ class TestRunMocked:
         # And ``cwd`` was the script directory.
         assert mock_popen.call_args.kwargs["cwd"] == str(fix_syspath)
 
+    def test_function_mode_reads_and_deletes_sidecar(self, fix_syspath):
+        """With ``args`` set, the runtime allocates a sidecar path,
+        threads it into the eval expression, and — after Octave
+        ‘exits’ — decodes the file into ``returned_values`` and
+        deletes the file.  We simulate Octave writing the sidecar by
+        intercepting ``Popen`` and doing the write ourselves in the
+        stub's ``communicate``."""
+        handle = self._resolve(fix_syspath)
+        options = self._opts(args=(2,))
+        log = StringIO()
+
+        # Capture the sidecar path so we can (a) write the payload
+        # from the stub, and (b) verify the parent unlinked it after
+        # ``run`` returned.
+        captured_paths = []
+
+        def fake_popen(argv, **kwargs):
+            # The sidecar path is embedded in the --eval argument.
+            eval_expr = argv[argv.index("--eval") + 1]
+            # Extract the path between the first pair of single quotes
+            # after ``fopen(``.
+            marker = "fopen('"
+            start = eval_expr.index(marker) + len(marker)
+            end = eval_expr.index("'", start)
+            path = eval_expr[start:end]
+            # Undo the ``''`` → ``'`` escape.
+            path = path.replace("''", "'")
+            captured_paths.append(path)
+            # Simulate Octave writing the JSON payload before exit.
+            with open(path, "w", encoding="utf-8") as sidecar:
+                sidecar.write(
+                    '{"values":[8],"types":[{"class":"double","size":[1,1]}]}'
+                )
+            proc = MagicMock()
+            proc.communicate.return_value = (b"", b"")
+            proc.returncode = 0
+            return proc
+
+        with (
+            patch(
+                "generic_grader.runtimes.octave.subprocess.Popen",
+                side_effect=fake_popen,
+            ),
+            patch(
+                "generic_grader.runtimes.octave.shutil.which",
+                return_value="/usr/bin/octave",
+            ),
+            # ``run`` reaps the group on every exit path; the stub's
+            # pid is a MagicMock, so the real killpg must never run.
+            patch("generic_grader.runtimes.octave.os.killpg"),
+        ):
+            result = OctaveRuntime().run(options, handle, log, iter([]))
+
+        assert result.returned_values == 8
+        # Sidecar path was captured …
+        assert len(captured_paths) == 1
+        # … and cleaned up by the ``finally`` in ``run``.
+        assert not os.path.exists(captured_paths[0])
+
+    def test_function_mode_uses_isolated_directory(self, fix_syspath):
+        """Function-mode ``run`` must copy the resolved ``.m`` file
+        into a private per-invocation directory renamed to
+        ``<obj_name>.m`` and use that directory as the subprocess
+        ``cwd``.  This is what makes the ``@reference_test`` swap
+        correct for Octave: ref and student files can coexist in the
+        submission directory (as ``ref_foo.m`` and ``foo.m``) yet
+        each subprocess only ever sees one of them, resolved by
+        ``obj_name`` — so Octave's file-stem-based function lookup
+        can never pick the wrong one.
+        """
+        # Write a ref-style handle whose stem differs from obj_name.
+        ref_path = fix_syspath / "ref_foo.m"
+        ref_path.write_text("function y = foo(x)\n  y = x + 1;\nendfunction\n")
+        options = self._opts(
+            obj_name="foo", sub_module="foo", ref_module="ref_foo", args=(1,)
+        )
+        log = StringIO()
+
+        seen_cwd = []
+        seen_files = []
+
+        def fake_popen(argv, **kwargs):
+            cwd = kwargs["cwd"]
+            seen_cwd.append(cwd)
+            # Snapshot the isolated directory's contents *while* the
+            # subprocess would be running — before the ``finally``
+            # cleanup runs — to prove the copy happened.
+            seen_files.append(sorted(os.listdir(cwd)))
+            # Also simulate Octave writing an empty sidecar so the
+            # decode path treats the call as returning nothing.
+            eval_expr = argv[argv.index("--eval") + 1]
+            marker = "fopen('"
+            start = eval_expr.index(marker) + len(marker)
+            end = eval_expr.index("'", start)
+            path = eval_expr[start:end].replace("''", "'")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"values":[],"types":[]}')
+            proc = MagicMock()
+            proc.communicate.return_value = (b"", b"")
+            proc.returncode = 0
+            return proc
+
+        with (
+            patch(
+                "generic_grader.runtimes.octave.subprocess.Popen",
+                side_effect=fake_popen,
+            ),
+            patch(
+                "generic_grader.runtimes.octave.shutil.which",
+                return_value="/usr/bin/octave",
+            ),
+            # ``run`` reaps the group on every exit path; the stub's
+            # pid is a MagicMock, so the real killpg must never run.
+            patch("generic_grader.runtimes.octave.os.killpg"),
+        ):
+            OctaveRuntime().run(options, str(ref_path), log, iter([]))
+
+        assert len(seen_cwd) == 1
+        isolated_dir = seen_cwd[0]
+        # cwd must be *not* the submission directory — that's the
+        # whole point of the copy — and must contain a
+        # ``<obj_name>.m`` file whose contents came from ``ref_foo.m``.
+        assert isolated_dir != str(fix_syspath)
+        assert seen_files[0] == ["foo.m"]
+        # The isolated directory should be cleaned up on return.
+        assert not os.path.exists(isolated_dir)
+
+    def test_sidecar_cleanup_survives_missing_file(self, fix_syspath):
+        """If Octave crashes so hard the sidecar file never gets
+        written, ``run`` still tries to unlink it — the resulting
+        :class:`FileNotFoundError` must be swallowed so the original
+        error is what the caller sees."""
+        handle = self._resolve(fix_syspath)
+        options = self._opts(args=(1,))
+        log = StringIO()
+
+        fake_proc = MagicMock()
+        fake_proc.communicate.return_value = (b"", b"boom\n")
+        fake_proc.returncode = 1
+
+        # Delete the sidecar out from under ``run`` between its
+        # allocation and the ``finally`` cleanup by patching unlink.
+        with (
+            patch(
+                "generic_grader.runtimes.octave.subprocess.Popen",
+                return_value=fake_proc,
+            ),
+            patch(
+                "generic_grader.runtimes.octave.shutil.which",
+                return_value="/usr/bin/octave",
+            ),
+            # ``run`` reaps the group on every exit path; the fake's
+            # pid is a MagicMock, so the real killpg must never run.
+            patch("generic_grader.runtimes.octave.os.killpg"),
+            patch(
+                "generic_grader.runtimes.octave.os.unlink",
+                side_effect=FileNotFoundError,
+            ),
+            # The primary error — OctaveRuntimeError from nonzero exit
+            # — must not be masked by the cleanup exception.
+            pytest.raises(OctaveRuntimeError),
+        ):
+            OctaveRuntime().run(options, handle, log, iter([]))
+
 
 # ---------------------------------------------------------------------------
 # Live-Octave integration
@@ -793,6 +1316,238 @@ class TestOctaveLive:
             iter([]),
         )
         assert "25" in log.getvalue()
+
+    def test_function_mode_captures_scalar_return_value(self, fix_syspath):
+        """End-to-end: an Octave function returning a scalar shows up
+        as a plain Python ``float`` on ``RuntimeResult.returned_values``
+        — which is exactly the shape the
+        ``function_return_values_match_reference`` test compares."""
+        (fix_syspath / "double_it.m").write_text(
+            textwrap.dedent(
+                """\
+                function y = double_it(x)
+                  y = x * 2;
+                end
+                """
+            )
+        )
+        options = Options(
+            language="octave",
+            obj_name="double_it",
+            sub_module="double_it",
+            ref_module="double_it",
+            args=(21,),
+            weight=1,
+        )
+        result = OctaveRuntime().run(
+            options,
+            str(fix_syspath / "double_it.m"),
+            StringIO(),
+            iter([]),
+        )
+        # Octave's ``jsonencode`` emits doubles for numeric scalars, so
+        # we compare with equality against the numeric value — the
+        # exact type check happens in the decoder unit tests above.
+        assert result.returned_values == 42
+
+    def test_function_mode_captures_vector_return_value(self, fix_syspath):
+        """A row vector returned from Octave round-trips as a NumPy
+        1-D array — the same shape a Python reference returning
+        ``np.arange(1, n+1)`` would produce."""
+        (fix_syspath / "range_of.m").write_text(
+            textwrap.dedent(
+                """\
+                function v = range_of(n)
+                  v = 1:n;
+                end
+                """
+            )
+        )
+        options = Options(
+            language="octave",
+            obj_name="range_of",
+            sub_module="range_of",
+            ref_module="range_of",
+            args=(4,),
+            weight=1,
+        )
+        result = OctaveRuntime().run(
+            options,
+            str(fix_syspath / "range_of.m"),
+            StringIO(),
+            iter([]),
+        )
+        assert isinstance(result.returned_values, np.ndarray)
+        assert result.returned_values.tolist() == [1, 2, 3, 4]
+
+    def test_function_mode_captures_multiple_return_values(self, fix_syspath):
+        """``[a, b] = f(x)`` in Octave becomes ``(a, b)`` in Python,
+        matching Python's own multiple-return convention."""
+        (fix_syspath / "pair.m").write_text(
+            textwrap.dedent(
+                """\
+                function [a, b] = pair(x)
+                  a = x;
+                  b = x + 1;
+                end
+                """
+            )
+        )
+        options = Options(
+            language="octave",
+            obj_name="pair",
+            sub_module="pair",
+            ref_module="pair",
+            args=(9,),
+            weight=1,
+        )
+        result = OctaveRuntime().run(
+            options,
+            str(fix_syspath / "pair.m"),
+            StringIO(),
+            iter([]),
+        )
+        assert result.returned_values == (9, 10)
+
+    def test_function_mode_void_function_gives_none(self, fix_syspath):
+        """A function with no output arguments — ``nargout == 0`` —
+        yields ``None`` (Python's convention for ‘no explicit
+        return’).  The sidecar payload is an empty JSON array."""
+        (fix_syspath / "printer.m").write_text(
+            textwrap.dedent(
+                """\
+                function printer(x)
+                  fprintf('got %d\\n', x);
+                end
+                """
+            )
+        )
+        options = Options(
+            language="octave",
+            obj_name="printer",
+            sub_module="printer",
+            ref_module="printer",
+            args=(5,),
+            weight=1,
+        )
+        log = StringIO()
+        result = OctaveRuntime().run(
+            options,
+            str(fix_syspath / "printer.m"),
+            log,
+            iter([]),
+        )
+        assert result.returned_values is None
+        assert "got 5" in log.getvalue()
+
+    @staticmethod
+    def _returned(fix_syspath, expr):
+        """Run ``y = <expr>`` as an Octave function and return its value."""
+        (fix_syspath / "gen.m").write_text(f"function y = gen(n)\n  y = {expr};\nend\n")
+        options = Options(
+            language="octave",
+            obj_name="gen",
+            sub_module="gen",
+            ref_module="gen",
+            args=(1,),
+            weight=1,
+        )
+        result = OctaveRuntime().run(
+            options, str(fix_syspath / "gen.m"), StringIO(), iter([])
+        )
+        return result.returned_values
+
+    @pytest.mark.parametrize(
+        "expr, shape",
+        [
+            ("[1 2 3]", (3,)),
+            ("[1;2;3]", (3, 1)),
+            ("[1 2;3 4]", (2, 2)),
+            ("zeros(1,0)", (0,)),
+            ("zeros(0,1)", (0, 1)),
+            ("zeros(0,3)", (0, 3)),
+            ("zeros(3,0)", (3, 0)),
+            ("reshape(1:8,2,2,2)", (2, 2, 2)),
+        ],
+    )
+    def test_live_array_shapes_round_trip(self, fix_syspath, expr, shape):
+        result = self._returned(fix_syspath, expr)
+        assert result.shape == shape
+
+    @pytest.mark.parametrize(
+        "expr, dtype",
+        [
+            ("[2 4]", np.float64),
+            ("[1.5 2]", np.float64),
+            ("int32([1 2])", np.int32),
+            ("uint8([1 2])", np.uint8),
+            ("single([1.5 2])", np.float32),
+            ("[true false]", np.bool_),
+        ],
+    )
+    def test_live_array_dtypes(self, fix_syspath, expr, dtype):
+        assert self._returned(fix_syspath, expr).dtype == dtype
+
+    def test_live_scalar_types(self, fix_syspath):
+        assert type(self._returned(fix_syspath, "5")) is float
+        assert type(self._returned(fix_syspath, "int32(5)")) is int
+        assert self._returned(fix_syspath, "true") is True
+        assert type(self._returned(fix_syspath, "single(2.5)")) is float
+
+    def test_live_nan_and_inf(self, fix_syspath):
+        result = self._returned(fix_syspath, "[1 NaN -Inf]")
+        assert result.dtype == np.float64
+        assert math.isnan(result[1])
+        assert result[2] == -math.inf
+        assert math.isnan(self._returned(fix_syspath, "NaN"))
+
+    def test_live_strings_and_char_matrix(self, fix_syspath):
+        assert self._returned(fix_syspath, "'abc'") == "abc"
+        assert self._returned(fix_syspath, "['ab';'cd']") == ["ab", "cd"]
+
+    def test_live_cells(self, fix_syspath):
+        assert self._returned(fix_syspath, "{1, 'a'}") == [1.0, "a"]
+        assert self._returned(fix_syspath, "{1; 'a'}") == [[1.0], ["a"]]
+        assert self._returned(fix_syspath, "{1, 2; 3, 4}") == [[1.0, 2.0], [3.0, 4.0]]
+        assert self._returned(fix_syspath, "{}") == []
+
+    def test_live_nested_cells_and_arrays_inside_cells(self, fix_syspath):
+        result = self._returned(fix_syspath, "{[2 3], {2, 3}}")
+        assert isinstance(result[0], np.ndarray)
+        assert result[1] == [2.0, 3.0]
+        assert self._returned(fix_syspath, "{{{'x'}}}") == [[["x"]]]
+        col = self._returned(fix_syspath, "{int32([1;2]), single(2.5)}")
+        assert col[0].dtype == np.int32
+        assert col[0].shape == (2, 1)
+        assert type(col[1]) is float
+        assert self._returned(fix_syspath, "{{single(2.5)}}")[0][0] == 2.5
+        assert self._returned(fix_syspath, "{{1; 2}, {}}") == [[[1.0], [2.0]], []]
+
+    def test_live_struct(self, fix_syspath):
+        assert self._returned(fix_syspath, "struct('a', 1, 'b', 'x')") == {
+            "a": 1.0,
+            "b": "x",
+        }
+
+    def test_live_void_and_multiple_still_work(self, fix_syspath):
+        (fix_syspath / "pair2.m").write_text(
+            "function [a, b] = pair2(x)\n  a = x;\n  b = [x; x];\nend\n"
+        )
+        options = Options(
+            language="octave",
+            obj_name="pair2",
+            sub_module="pair2",
+            ref_module="pair2",
+            args=(3,),
+            weight=1,
+        )
+        a, b = (
+            OctaveRuntime()
+            .run(options, str(fix_syspath / "pair2.m"), StringIO(), iter([]))
+            .returned_values
+        )
+        assert a == 3.0
+        assert b.shape == (2, 1)
 
     def test_octave_runtime_error_carries_stderr(self, fix_syspath):
         """Deliberately reference an undefined identifier so the
@@ -960,6 +1715,46 @@ class TestOctaveLive:
                 break
             assert time.monotonic() < deadline, "process group survived"
             time.sleep(0.05)
+
+    def test_function_mode_ref_and_sub_isolated_from_shared_dir(self, fix_syspath):
+        """Live end-to-end check for the isolation the mocked test
+        above documents: two ``.m`` files coexist in the same
+        directory but define the *same* function name differently,
+        and each ``run`` invocation resolves to the file it was
+        pointed at — not to whichever one happens to share Octave's
+        function-lookup priority.
+
+        This is the exact scenario ``@reference_test`` produces, and
+        it's what would silently break the ``function/*`` test types
+        under Octave if the runtime didn't run each file from a
+        private CWD.
+        """
+        (fix_syspath / "double_it.m").write_text(
+            "function y = double_it(x)\n  y = x * 3;\nendfunction\n"
+        )
+        (fix_syspath / "ref_double_it.m").write_text(
+            "function y = double_it(x)\n  y = x * 2;\nendfunction\n"
+        )
+        options = Options(
+            language="octave",
+            obj_name="double_it",
+            sub_module="double_it",
+            ref_module="ref_double_it",
+            args=(21,),
+            weight=1,
+        )
+
+        # Run the reference file explicitly; must return 42.
+        ref_result = OctaveRuntime().run(
+            options, str(fix_syspath / "ref_double_it.m"), StringIO(), iter([])
+        )
+        assert ref_result.returned_values == 42
+
+        # Run the submission file explicitly; must return 63.
+        sub_result = OctaveRuntime().run(
+            options, str(fix_syspath / "double_it.m"), StringIO(), iter([])
+        )
+        assert sub_result.returned_values == 63
 
 
 @pytest.mark.skipif(not _HAVE_OCTAVE, reason="GNU Octave not installed")

@@ -84,6 +84,7 @@ Design overview
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -94,6 +95,8 @@ import sys
 import tempfile
 from textwrap import dedent
 from unittest import TestCase
+
+import numpy as np
 
 from generic_grader.runtimes.base import (
     RuntimeExecutionError,
@@ -229,6 +232,158 @@ def _format_args(args, kwargs) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Return-value decoding
+# ---------------------------------------------------------------------------
+_NUMPY_DTYPES = {
+    "double": np.float64,
+    "single": np.float32,
+    "logical": np.bool_,
+    "int8": np.int8,
+    "int16": np.int16,
+    "int32": np.int32,
+    "int64": np.int64,
+    "uint8": np.uint8,
+    "uint16": np.uint16,
+    "uint32": np.uint32,
+    "uint64": np.uint64,
+}
+_SCALAR_TYPES = {"double": float, "single": float, "logical": bool}
+
+# Describes a value's class and size, recursing into cells, because
+# jsonencode loses both for a cell's contents.  jsonencode also rejects
+# a non-integral single scalar, so singles are widened to double.
+_HELPER_FNS = """\
+function gg_d__ = gg_describe__(v)
+  gg_d__ = struct('class', class(v), 'size', size(v));
+  if iscell(v)
+    gg_d__.items = cellfun(@gg_describe__, v(:)', 'UniformOutput', false);
+  endif
+endfunction
+function v = gg_widen__(v)
+  if isa(v, 'single')
+    v = double(v);
+  elseif iscell(v)
+    v = cellfun(@gg_widen__, v, 'UniformOutput', false);
+  endif
+endfunction
+"""
+
+
+def _decode_natural(value):
+    """Decode JSON that has no class information (struct contents).
+
+    Numbers become ``float`` (Octave's default class), all-number lists
+    become ``float64`` arrays and all-bool lists become ``bool`` arrays.
+    """
+    if isinstance(value, dict):
+        return {k: _decode_natural(v) for k, v in value.items()}
+    if isinstance(value, list):
+        if value and all(type(v) is bool for v in value):
+            return np.array(value, dtype=np.bool_)
+        if value and all(type(v) in (int, float) for v in value):
+            return np.array(value, dtype=np.float64)
+        return [_decode_natural(v) for v in value]
+    if type(value) is int:
+        return float(value)
+    return value
+
+
+def _decode_cell(value, desc):
+    """Decode a cell array to nested lists, rows outermost.
+
+    Each element is decoded with its own descriptor, so a nested cell is
+    a list and a matrix is an array.  ``jsonencode`` flattens a cell
+    matrix in column-major order, so the ``size`` is what restores the
+    rows.
+    """
+    size = desc["size"]
+    items = [
+        _decode_typed_value(v, d) for v, d in zip(value, desc["items"], strict=True)
+    ]
+    if len(size) != 2 or size[0] == 1 or len(items) != size[0] * size[1]:
+        return items
+    rows, cols = size
+    return [[items[j * rows + i] for j in range(cols)] for i in range(rows)]
+
+
+def _decode_typed_value(value, desc):
+    """Convert one sidecar value using its descriptor.
+
+    The descriptor is ``{"class", "size"}``, plus ``"items"`` (one
+    descriptor per element) for a cell.  ``jsonencode`` writes a row and
+    a column as the same JSON array and an integral ``double`` the same
+    as an integer, so those facts travel beside the value.  Numeric
+    arrays keep their Octave class as the NumPy dtype and their shape:
+    ``1xN`` is ``(N,)``, ``Nx1`` is ``(N, 1)``, and empties keep both
+    dimensions.  Scalars are Python ``float`` (``double``/``single``),
+    ``bool`` or ``int``.
+    """
+    cls, size = desc["class"], desc["size"]
+    if cls == "char":
+        return value
+    if cls == "cell":
+        return _decode_cell(value, desc)
+    if cls == "struct":
+        return _decode_natural(value)
+    dtype = _NUMPY_DTYPES.get(cls)
+    if dtype is None or value is None:
+        return _decode_natural(value)
+    if not isinstance(value, list):
+        return _SCALAR_TYPES.get(cls, int)(value)
+    arr = np.array(value, dtype=dtype)
+    if arr.size == math.prod(size):
+        arr = arr.reshape((size[1],) if len(size) == 2 and size[0] == 1 else size)
+    return arr
+
+
+def _decode_returned_values(payload):
+    """Decode the JSON sidecar the Octave runtime writes for a call.
+
+    ``payload`` is either the raw JSON text or an already-parsed
+    object.  The runtime writes ``{"values": [...], "types": [...]}``,
+    one entry per ``nargout``, so each value can be decoded with its
+    Octave class and size (see :func:`_decode_typed_value`):
+
+    * no values → the callable produced no return value; we return
+      ``None`` to match a Python function with no explicit ``return``.
+    * one value → we unwrap it; Python's convention is that
+      ``y = f(x)`` yields a bare value, not a 1-tuple.
+    * two or more → we return a ``tuple`` of the decoded elements,
+      matching Python's own multiple-return convention.
+
+    Kept as a module-level helper (rather than a method) so unit tests
+    can exercise every branch without spinning up an Octave process.
+    """
+    if isinstance(payload, (str, bytes)):
+        payload = json.loads(payload)
+    if not isinstance(payload, dict):
+        raise ValueError(  # noqa: TRY004 — malformed data, not a wrong argument type
+            "Octave return-value sidecar must be a JSON object; got "
+            f"{type(payload).__name__}."
+        )
+    try:
+        values = payload["values"]
+        types = payload["types"]
+    except KeyError as e:
+        raise ValueError(f"Octave return-value sidecar lacks {e}.") from e
+    if not (
+        isinstance(values, list)
+        and isinstance(types, list)
+        and len(values) == len(types)
+    ):
+        raise ValueError(
+            "Octave return-value sidecar 'values' and 'types' must be "
+            "lists of the same length."
+        )
+    decoded = [_decode_typed_value(v, d) for v, d in zip(values, types, strict=True)]
+    if len(decoded) == 0:
+        return None
+    if len(decoded) == 1:
+        return decoded[0]
+    return tuple(decoded)
+
+
+# ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
 class OctaveRuntime:
@@ -314,23 +469,129 @@ class OctaveRuntime:
                 "absolute path."
             )
 
+        mem_bytes = max(1, int(options.memory_limit_GB * _GB))
+        cpu_seconds = max(1, int(options.time_limit) + 1)
+
+        # Function-mode calls ask Octave to write the return values to a
+        # temp file so we can decode them back into Python.  Script mode
+        # (no args, no kwargs) skips the sidecar entirely — there is no
+        # single value to capture, and the log-based tests are the
+        # ones that consume script-mode output.
+        is_script = not options.args and not options.kwargs
         # Script mode runs in the file's own directory, which puts it on
         # Octave's load path.  Function mode runs from a private copy.
         script_dir = os.path.dirname(handle)
         stem = os.path.splitext(os.path.basename(handle))[0]
-        stage_dir = None
-        source_path = None
+        sidecar_path: str | None = None
+        stage_dir: str | None = None
+        source_path: str | None = None
         try:
-            if options.args or options.kwargs:
+            if not is_script:
                 stage_dir, source_path = self._stage_function_run(options, handle)
                 script_dir = stage_dir
-            return self._launch(
-                options, executable, script_dir, stem, source_path, log, entries
+                # Octave, not Python, writes the file, so it is created
+                # here and the path handed across the process boundary.
+                fd, sidecar_path = tempfile.mkstemp(
+                    prefix="gg_octave_return_", suffix=".json"
+                )
+                os.close(fd)
+
+            eval_expr = self._build_eval_expression(
+                options, stem, sidecar_path, source_path
             )
+            argv = [
+                sys.executable,
+                "-I",
+                "-c",
+                _LAUNCHER,
+                str(mem_bytes),
+                str(cpu_seconds),
+                executable,
+                "--no-gui",
+                "--norc",
+                "--no-init-file",
+                "--quiet",
+                "--eval",
+                eval_expr,
+            ]
+
+            stdin_bytes = self._build_stdin(entries)
+            env = self._safe_env()
+
+            # Child output goes to disk-backed temp files (bounded by
+            # RLIMIT_FSIZE) instead of unbounded in-memory pipes.
+            with (
+                tempfile.TemporaryFile() as out_file,
+                tempfile.TemporaryFile() as err_file,
+            ):
+                try:
+                    proc = subprocess.Popen(
+                        argv,
+                        cwd=script_dir,
+                        stdin=subprocess.PIPE,
+                        stdout=out_file,
+                        stderr=err_file,
+                        env=env,
+                        start_new_session=True,
+                    )
+                except FileNotFoundError as e:
+                    # Race: which() found the executable a moment ago but it
+                    # vanished before exec.  Convert to the same
+                    # not-installed error the up-front check produces.
+                    raise OctaveNotInstalledError(str(e)) from e
+
+                try:
+                    proc.communicate(input=stdin_bytes, timeout=options.time_limit)
+                except subprocess.TimeoutExpired:
+                    self._reap_group(proc)
+                    out_bytes, err_bytes = self._read_captures(out_file, err_file)
+                    self._raise_if_output_overflow(options, out_bytes, err_bytes)
+                    # The timeout error must win over a log-limit error.
+                    try:
+                        self._tee_to_log(out_bytes, log)
+                    except LogLimitExceededError:
+                        pass
+                    raise OctaveTimeoutError(
+                        f"Your `{options.obj_name}` took longer than "
+                        f"{options.time_limit} second(s) and was terminated."
+                    )
+                except Exception:
+                    self._reap_group(proc)
+                    raise
+
+                self._reap_group(proc)
+                out_bytes, err_bytes = self._read_captures(out_file, err_file)
+                self._raise_if_output_overflow(options, out_bytes, err_bytes)
+                self._tee_to_log(out_bytes, log)
+                if proc.returncode != 0:
+                    stderr = err_bytes.decode("utf-8", errors="replace")
+                    if source_path and "nested functions not implemented" in stderr:
+                        stderr += (
+                            "\nEnd every function in the file with `end` or "
+                            "`endfunction` so a subfunction can be called."
+                        )
+                    raise OctaveRuntimeError(
+                        f"Octave exited with code {proc.returncode} while running "
+                        f"`{options.obj_name}`.",
+                        stderr=stderr,
+                    )
+
+                returned = self._read_sidecar(sidecar_path)
+                return RuntimeResult(returned_values=returned)
         finally:
+            # Always try to clean up the sidecar — including on early
+            # exceptions above.  Ignore "already gone" races.
+            if sidecar_path is not None:
+                try:
+                    os.unlink(sidecar_path)
+                except FileNotFoundError:  # pragma: no cover — race
+                    pass
             if stage_dir is not None:
                 shutil.rmtree(stage_dir, ignore_errors=True)
 
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
     @staticmethod
     def _stage_function_run(options: Options, handle: str) -> tuple[str, str | None]:
         """Copy ``handle`` into a fresh directory for a function-mode call.
@@ -376,105 +637,12 @@ class OctaveRuntime:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 
-    def _launch(
-        self,
-        options: Options,
-        executable: str,
-        script_dir: str,
-        stem: str,
-        source_path: str | None,
-        log,
-        entries,
-    ) -> RuntimeResult:
-        """Run Octave in ``script_dir`` and translate its outcome."""
-        eval_expr = self._build_eval_expression(options, stem, source_path)
-        mem_bytes = max(1, int(options.memory_limit_GB * _GB))
-        cpu_seconds = max(1, int(options.time_limit) + 1)
-        argv = [
-            sys.executable,
-            "-I",
-            "-c",
-            _LAUNCHER,
-            str(mem_bytes),
-            str(cpu_seconds),
-            executable,
-            "--no-gui",
-            "--norc",
-            "--no-init-file",
-            "--quiet",
-            "--eval",
-            eval_expr,
-        ]
-
-        stdin_bytes = self._build_stdin(entries)
-        env = self._safe_env()
-
-        # Child output goes to disk-backed temp files (bounded by
-        # RLIMIT_FSIZE) instead of unbounded in-memory pipes.
-        with (
-            tempfile.TemporaryFile() as out_file,
-            tempfile.TemporaryFile() as err_file,
-        ):
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=script_dir,
-                    stdin=subprocess.PIPE,
-                    stdout=out_file,
-                    stderr=err_file,
-                    env=env,
-                    start_new_session=True,
-                )
-            except FileNotFoundError as e:
-                # Race: which() found the executable a moment ago but it
-                # vanished before exec.  Convert to the same
-                # not-installed error the up-front check produces.
-                raise OctaveNotInstalledError(str(e)) from e
-
-            try:
-                proc.communicate(input=stdin_bytes, timeout=options.time_limit)
-            except subprocess.TimeoutExpired:
-                self._reap_group(proc)
-                out_bytes, err_bytes = self._read_captures(out_file, err_file)
-                self._raise_if_output_overflow(options, out_bytes, err_bytes)
-                # The timeout error must win over a log-limit error.
-                try:
-                    self._tee_to_log(out_bytes, log)
-                except LogLimitExceededError:
-                    pass
-                raise OctaveTimeoutError(
-                    f"Your `{options.obj_name}` took longer than "
-                    f"{options.time_limit} second(s) and was terminated."
-                )
-            except Exception:
-                self._reap_group(proc)
-                raise
-
-            self._reap_group(proc)
-            out_bytes, err_bytes = self._read_captures(out_file, err_file)
-            self._raise_if_output_overflow(options, out_bytes, err_bytes)
-            self._tee_to_log(out_bytes, log)
-            if proc.returncode != 0:
-                stderr = err_bytes.decode("utf-8", errors="replace")
-                if source_path and "nested functions not implemented" in stderr:
-                    stderr += (
-                        "\nEnd every function in the file with `end` or "
-                        "`endfunction` so a subfunction can be called."
-                    )
-                raise OctaveRuntimeError(
-                    f"Octave exited with code {proc.returncode} while running "
-                    f"`{options.obj_name}`.",
-                    stderr=stderr,
-                )
-
-            return RuntimeResult(returned_values=None)
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
     @staticmethod
     def _build_eval_expression(
-        options: Options, stem: str, source_path: str | None = None
+        options: Options,
+        stem: str,
+        sidecar_path: str | None = None,
+        source_path: str | None = None,
     ) -> str:
         """Construct the ``--eval`` argument for the Octave subprocess.
 
@@ -489,7 +657,11 @@ class OctaveRuntime:
         * **Function mode** (any args or kwargs supplied).  We call
           ``<obj_name>(<serialized args>)``.  When ``source_path`` is
           given, that script is ``source``d first so a subfunction of
-          the file is defined (see :meth:`_stage_function_run`).
+          the file is defined (see :meth:`_stage_function_run`).  When
+          ``sidecar_path`` is supplied, we also ask Octave to introspect
+          the callable's ``nargout``, capture every return value into a
+          cell, and ``jsonencode`` the result to that path so the parent
+          process can decode it.
 
         The file's directory is on Octave's path because ``Popen`` runs
         it with that directory as its cwd.  The ``try / catch`` wrapper
@@ -508,11 +680,47 @@ class OctaveRuntime:
         if is_script:
             body = f"{stem};"
         else:
-            body = f"{options.obj_name}{_format_args(options.args, options.kwargs)};"
-            if source_path:
-                escaped = source_path.replace("'", "''")
-                body = f"source('{escaped}'); {body}"
-        return dedent(
+            arg_expr = _format_args(options.args, options.kwargs)
+            if sidecar_path is None:
+                # Kept for internal use / tests that don't want a
+                # sidecar; production ``run`` always passes one.
+                body = f"{options.obj_name}{arg_expr};"
+            else:
+                # ``nargout`` returns the fixed output count for named
+                # functions or ``-1`` for varargout — in the latter
+                # case we conservatively capture one output, which is
+                # the overwhelmingly common ``y = f(x)`` shape.  We
+                # single-quote the sidecar path with Octave's
+                # doubled-quote escape rule so paths containing quotes
+                # (rare, but possible in ``TMPDIR``) still parse.
+                escaped_path = sidecar_path.replace("'", "''")
+                body = (
+                    f"gg_nout__ = nargout('{options.obj_name}');\n"
+                    f"              if (gg_nout__ < 0); gg_nout__ = 1; endif\n"
+                    f"              if (gg_nout__ == 0)\n"
+                    f"                {options.obj_name}{arg_expr};\n"
+                    f"                gg_ret__ = {{}};\n"
+                    f"              else\n"
+                    f"                gg_ret__ = cell(1, gg_nout__);\n"
+                    f"                [gg_ret__{{1:gg_nout__}}] = "
+                    f"{options.obj_name}{arg_expr};\n"
+                    f"              endif\n"
+                    f"              gg_types__ = cellfun(@gg_describe__, gg_ret__, "
+                    f"'UniformOutput', false);\n"
+                    f"              gg_ret__ = cellfun(@gg_widen__, gg_ret__, "
+                    f"'UniformOutput', false);\n"
+                    f"              gg_fid__ = fopen('{escaped_path}', 'w');\n"
+                    f"              fprintf(gg_fid__, '%s', jsonencode("
+                    f"struct('values', {{gg_ret__}}, 'types', {{gg_types__}}), "
+                    f"'ConvertInfAndNaN', false));\n"
+                    f"              fclose(gg_fid__);"
+                )
+        if source_path and not is_script:
+            escaped_source = source_path.replace("'", "''")
+            body = f"source('{escaped_source}'); {body}"
+        # Command-line functions cannot be defined inside the try block.
+        prelude = _HELPER_FNS if sidecar_path is not None and not is_script else ""
+        return prelude + dedent(
             f"""\
             try
               {body}
@@ -523,6 +731,36 @@ class OctaveRuntime:
             exit(0);
             """
         )
+
+    @staticmethod
+    def _read_sidecar(sidecar_path: str | None):
+        """Read and decode the return-value sidecar Octave wrote.
+
+        Returns ``None`` when ``sidecar_path`` is ``None`` (script mode)
+        or when the file is missing / empty — the latter is not an
+        error, it simply means the callable didn't produce anything
+        we can capture.  Any other decoding failure surfaces as an
+        :class:`OctaveRuntimeError` so the student sees a clear
+        "return value could not be captured" message instead of a
+        traceback deep inside :mod:`json`.
+        """
+        if sidecar_path is None:
+            return None
+        try:
+            with open(sidecar_path, encoding="utf-8") as handle:
+                text = handle.read()
+        except FileNotFoundError:
+            return None
+        if not text.strip():
+            return None
+        try:
+            return _decode_returned_values(text)
+        except (ValueError, TypeError, KeyError) as e:
+            raise OctaveRuntimeError(
+                "Could not decode the return value(s) produced by Octave. "
+                f"Raw payload: {text!r}",
+                stderr=str(e),
+            ) from e
 
     @staticmethod
     def _build_stdin(entries) -> bytes:

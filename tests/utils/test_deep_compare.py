@@ -529,3 +529,9 @@ def test_fraction_beyond_float_range_does_not_raise_overflow_error():
     assert deep_compare(huge, huge)[0]
     assert not deep_compare(huge, huge + 1, rtol=0.0, atol=0.0)[0]
     assert deep_compare(huge, huge + 1, rtol=0.0, atol=1.0)[0]
+
+
+def test_nan_inside_arrays_equals_nan_like_scalars():
+    a = np.array([1.0, np.nan])
+    assert deep_compare(a, a.copy())[0]
+    assert not deep_compare(a, np.array([1.0, 2.0]))[0]

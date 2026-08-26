@@ -446,12 +446,11 @@ def test_array_compare_nan_handling():
 
 
 def test_array_compare_both_nan():
-    """Test that NaN in both arrays is handled (numpy considers NaN != NaN)."""
+    """NaN in the same position of both arrays is equal, as for scalars."""
     a = np.array([1.0, np.nan, 3.0])
     b = np.array([1.0, np.nan, 3.0])
-    # np.allclose returns False when NaN is present, even if both have NaN
     equal, _ = array_compare(a, b)
-    assert not equal  # This is numpy's standard behavior
+    assert equal
 
 
 def test_array_compare_inf_handling():
@@ -565,3 +564,25 @@ def test_array_diff_details_2d_multiple_diffs():
     assert "at (0, 1)" in text and "99" in text
     assert "at (1, 2)" in text and "88" in text
     assert "at (2, 1)" in text and "77" in text
+
+
+def test_array_compare_nan_in_same_position_is_equal():
+    a = np.array([1.0, np.nan, 3.0])
+    assert array_compare(a, a.copy())[0]
+
+
+def test_array_compare_one_sided_nan_is_flagged():
+    a = np.array([1.0, np.nan, 3.0])
+    b = np.array([1.0, 2.0, 3.0])
+    equal, details = array_compare(a, b)
+    assert not equal
+    assert "at (1,)" in details
+
+
+def test_array_compare_details_skip_matching_nan():
+    """Only the real mismatch is reported, not the matching NaN."""
+    a = np.array([np.nan, 5.0])
+    b = np.array([np.nan, 6.0])
+    _, details = array_compare(a, b)
+    assert "at (1,)" in details
+    assert "at (0,)" not in details
